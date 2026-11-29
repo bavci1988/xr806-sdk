@@ -2,7 +2,8 @@
 
 Findings from reverse engineering `bin/xradio_v3/wlan_fw.bin` and
 `lib/xradio_v3/libxrwireless.a` (the objects keep full DWARF debug info).
-Nothing here is verified on hardware unless it says so.
+The sections on the stock firmware are not verified on hardware unless they say so. The sections on the
+esphome-xr806 modules describe code that runs on a Tuya WXU module (TRV16 thermostat).
 
 ## Wake sources
 
@@ -66,12 +67,12 @@ WLAN 0xFFF0xxxx to 0x6800xxxx and WLAN 0x0900xxxx to 0x6800C000 + offset
   nonce for every frame, so a repeated frame cannot carry more than one valid
   message.
 
-In esphome-xr806, `xr806: experimental_wifi_fw_standby_patch:` is the only
-switch for changing the WLAN firmware's standby behaviour. Today it puts the API
-connection on this keepalive to observe how the firmware behaves; a patched
-`wlan_fw.bin` will be selected by the same switch.
+In esphome-xr806 the option `xr806: ha_wifi_fw_keepalive:` uses these four commands, but with its own keepalive
+code in the WLAN firmware (next sections). The vendor keepalive is not used.
 
-## Keepalive implementation (in the patch, not the ROM)
+## Vendor keepalive in firmware 02.132 (replaced by esphome-xr806)
+
+This describes the stock file. esphome-xr806 puts its own modules over this code; see the next section.
 
 The ROM's MIB write dispatcher (0x14674) first calls a patch hook through a
 function pointer (0x0900A226). MIBs 0x1076..0x1079 are handled entirely there:
@@ -96,86 +97,122 @@ called by the receive filter (0x0900A15A) and the wake pattern match
 (0x0900A1C2). Verified on hardware: after 2 acknowledged frames the IP ID had
 grown by 11.
 
-### Extension (esphome-xr806, experimental_wifi_fw_standby_patch)
+## esphome-xr806 modules (`ha_wifi_fw_keepalive`)
 
-Implemented in `esphome/components/xr806/build_support/wlan_fw_patch.py` and
-`wlan_fw_keepalive.S`; applied at build time to the stock file (SHA-256
-`0d08b6c6…`), nothing patched is stored. The file's checksum is the last word
-of record type 4: all 32-bit words of the file sum to zero. Besides the two
-changes below, data segments from the peer are passed to the host
-(0x0900A14E `movs r2,#0` -> `b 0x0900A220`, after the `beq` that skips
-segments without data) instead of being acknowledged and dropped by the
-firmware. A first version replaced that `beq` with `bne 0x0900A220`, which sent
-a firmware acknowledgement for every pure ACK from the peer.
+Source: `esphome/components/xr806/build_support/wlan_fw_module.py` and `wlan_keepalive/keepalive.c`, `sleep.c`,
+`rom.h` in esphome-xr806. Host side: `api_keepalive_offload.cpp`, `wlan_fw_swap.cpp`, `standby_controller.cpp`.
 
-The frame chooser uses k = `(sequence - TcpSeqInit) / PayloadLen`; the first
-version used the IP ID and chose wrong frames on hardware.
+### Build
 
-Original plan:
+- The build takes the stock `wlan_fw.bin` of this SDK (02.132, SHA-256 `0d08b6c6…`), compiles the two modules for
+  the WLAN core (ARM926EJ-S, Thumb) and writes the result to the build directory. Nothing changed is stored in a
+  repository. Any other stock file is refused.
+- The modules lie over the vendor keepalive, the vendor sleep handler and the debug hooks, inside data the stock
+  file already loads, so the file keeps its size. Free code areas: 0x09009D84..0x0900A820 (with two words that
+  other functions read left in place), 0x0900B6DC..0x0900B830 and 0x0900B408..0x0900B4F4.
+- Module data is in the vendor keepalive's data area (0x0900BB8C..0x0900BFB0), which the file does not load. The
+  vendor keepalive's initialisation function (0x0900076C) becomes a jump to `module_init`, which clears it.
+- The file's checksum is the last word of record type 4: all 32-bit words of the file sum to zero.
 
-- Remove the immediate send at 0x0900A374 so the first frame goes out one
-  period after configuration, not while the host suspends the WLAN.
-- At 0x09009E0C choose frame k = `IP ID - IPIdInit` from a list of equally long
-  pre-encrypted frames in the payload areas of all three keepalive entries
-  (5 frames of 23 bytes each); code in the UDP keepalive's space.
-- The host wakes on its own timer before the list runs out, reads k from the
-  state above, moves lwIP's sequence by k frames and sends the frames the
-  firmware did not send itself, so its Noise counter matches Home Assistant's.
+Changed words of the firmware:
 
-### Frame areas and wake pattern table
+| Address | Stock | Now |
+|---|---|---|
+| 0xFFF0072C | 0x0900A013 | `keepalive_receive` (receive hook) |
+| 0xFFF00730 | 0x0900A227 | `keepalive_mib` (MIB pre-handler) |
+| 0x09001388 | 0x0900B6DD | `sleep_event` (handler of event 4) |
+| 0xFFF00438 | 0x00019223 | `sleep_idle` (idle hook) |
+| 0xFFF00468 | 0xFFF09041 | `sleep_timer_start` |
+| 0xFFF000D4 | 0x000054E7 | `sleep_warm_start` (warm start in the reset code) |
+| 0xFFF00448 | 0x0900B53D | `sleep_set_timing` (wake timing) |
+| 0xFFF0041C..0xFFF00434 | debug hooks in the patch | the ROM's empty functions, as in firmware 02.138 |
 
-The wake pattern table (MIB 0x1077, 432 bytes) is copied to 0x0900BE00: three
-entries of 0x84 bytes (`Enable` u16, `PayloadLen` u16, 128 payload bytes), then
-the global `Enable` (0x0900BF8C) and eight IPv4 filters (0x0900BF90). The
-firmware reads an entry's payload only when its `Enable` is set (receive
-filter 0x0900A17A and 0x0900A1EC; the MIB handler clears disabled entries).
-No other code in the patch or the ROM refers to it. esphome-xr806 never enables
-an entry (`wake_on_peer` only uses the global `Enable` and the IPv4 filter), so
-the three payloads hold further keepalive frames: the host writes them through
-the WLAN RAM window (0x68017E04 + e * 0x84) after the wake MIB and reads one
-word back with MIB 9. With six areas, 30 frames of 23 bytes fit (4 minutes at
-8 s).
+### Keepalive module
 
-### Receive filter while the host sleeps
+- Configured with the vendor's MIBs, so the driver needs no change. 0x1076 gives the TCP connection (server 0
+  only). 0x1077 is accepted and ignored. 0x1078 gives period, timeout, retry limit, a stop count, the frame length
+  and the number of frames. 0x1079 is host sleep.
+- The host writes the frames directly through the WLAN RAM window before it sends MIB 0x1078: `struct keepalive` is
+  at 0x0900BB8C (M33 0x68017B8C), the state (sequence, acknowledgement, IP ID, retries and flags) at +4, the frames
+  at +0x3C. The list holds 704 bytes: 30 frames of an encrypted `PingResponse` (23 bytes).
+- Every period the module sends frame k = `(sequence - TcpSeqInit) / frame length` as a TCP segment with PSH|ACK.
+  The first frame goes out one period after configuration, not while the host suspends the WLAN.
+- A frame counts only when the peer's acknowledgement number is its sequence plus its length. A frame that is not
+  acknowledged is sent again after the timeout (5 s); after the retry limit (3) the keepalive stops and the host
+  is woken with state 3.
+- After the stop count or the last frame nothing more is sent. Home Assistant then pings after its own idle time
+  (20 s), and that data wakes the host. This is the planned wake.
+- While host sleep is set, the receive hook passes these to the host and drops other IPv4 packets:
+  - segments of the keepalive connection that need the host: data, FIN, RST, a segment below the host's `rcv_nxt`,
+    a segment without ACK;
+  - a TCP SYN (no other flag, not a fragment) to port 80, 3232 or 6053: web server, OTA and a new API connection.
+- Data from the peer that also acknowledges the frame in flight is dropped while the host sleeps; the peer sends
+  it again and that copy goes to the host. Passing such a segment stalled the WLAN core with the vendor firmware.
+- The first IPv4 frame passed to the sleeping host is also announced with the wake message (type 0x0811,
+  state 2). A frame handed to the sleeping host keeps the core out of deep sleep, and its clock stands still in
+  that state; without the message a frame that fails to wake the host would leave the core stuck until the host's
+  own timer.
 
-The receive filter (0x0900A012) passes non-IPv4 frames to the host. IPv4
-packets of a keepalive connection are handled first (ACKs, data). At the end
-(0x0900A20E), while host sleep is set (MIB 0x1079), every other IPv4 packet is
-dropped unless its source matched one of the IPv4 wake filters. So the web
-server, OTA or a new API connection could not wake the host. The patch now
-passes a TCP SYN without ACK to the host (0x0900A216 calls the code next to the
-frame chooser; r6 = IPv4 header, r5 = TCP header there).
+### Host side of the keepalive
 
-A first version made the WLAN core crash during standby and was reverted;
-the later version (SYN alone, not a fragment, to the web server or OTA port,
-since also the native API port) is in use. Later analysis showed that these
-crashes are the general "Device cannot wakeup" hang, which also happens with
-the stock firmware.
+- Before standby the API encrypts the frames as usual; the socket write is caught (`lwip_write` is linked through
+  a wrapper), and the frames go to the firmware with lwIP's sequence numbers.
+- Frames built per sleep: (`wake_after` - 40 s) / `ping_interval`, plus one spare, at most 30. The firmware stops
+  one frame before the end of the list; the host sends the remaining frames after the wake.
+- After the wake the host reads the state, moves lwIP's sequence by the frames the firmware sent and sends the
+  frames it did not send, so the Noise counters of both sides match. Anything unexpected closes the API
+  connection, and Home Assistant connects again.
+- The flash image keeps the stock `wlan_fw.bin`. `XR806WlanFirmwareSwap` loads the changed firmware 60 s after the
+  station connected, by restarting the WLAN core, and goes back to the stock firmware when the station does not
+  connect again within 120 s. With `load_at_boot: true` the changed firmware is loaded at boot; after three starts
+  in a row without a confirmed connection the stock firmware is used until the next firmware update.
 
-### Acknowledgements, FIN and RST
+### Sleep module
 
-The stock receive filter matches a keepalive server by the two ports only (UDP
-included) and then takes every segment with ACK set for the acknowledgement of
-the frame in flight (0x0900A144 -> 0x0900A720); it never looks at the
-acknowledgement number. A duplicate ACK or a ping from the peer that crossed
-the frame counted a frame that was lost on the air, which was then never sent
-again. The patch (`peer_segment` in `wlan_fw_keepalive.S`, at 0x0900A4C8 in the
-UDP keepalive) counts a frame only when the acknowledgement number is the
-sequence plus `PayloadLen`, passes FIN and RST of a keepalive connection to the
-host and drops segments with the server's ports that are not TCP. Without it a
-FIN or RST from the peer was dropped while the host slept.
+The vendor sleep handler (the same code in 02.132 and 02.138) rebuilt in C, with these additions:
 
-### Timers stalling during standby
+- `sleep_record` at 0x0900BEA8 (24 words, magic `SLP1`): the last sleep entry and a count of warm starts that
+  reached the reset code. The host reads it after the core stopped answering.
+- Timers are never started with less than 4 us. The ROM writes a shorter delay straight into the hardware timer,
+  while its own timer processing never programs less than 4 us.
+- A lead time longer than the sleep no longer wraps around to the longest sleep, and the wake compare is at least
+  a minimum number of ticks ahead of the counter. The real values never fail these checks.
+- The idle hook tells the power controller to stay awake while a reason to stay awake exists ("the core
+  overslept": the core's clock stood still in the idle wait while the host slept).
+- The waits of the power controller when it switches the WLAN domain on (WLAN device data file, element 0xC3:
+  125 us for the supply and 563 us for the oscillator) are raised to 500 us and 2000 us.
 
-ROM timer list: head at 0xFFF01C6C, nodes `{next, prev, expiry, callback,
-argument}`, start 0xEDE2 (stops first when `prev` is set, inserts sorted with
-interrupts off, programs the hardware timer when the node becomes the head),
-stop 0xEEB4, init 0x195B0 (does not unlink). Time is `[0x0AC00004] +
-[0xFFF0560C]`. Stopping the head timer clears the pending-timer flag
-(0xEF4C with 0x10) but does not program the hardware timer for the next node.
-On hardware the keepalive timers occasionally stopped firing while the list
-itself was intact, and the core sometimes no longer answered the host. The
-keepalive's ACK handler stopped the retransmit timer (0x0900A756), usually the
-head, on every ACK; the patch removes that stop, so the timer just expires and
-its handler (0x0900A7A6) returns when nothing is in flight. That change was
-reverted: the hangs also happened with the stock firmware.
+### ROM timers
+
+ROM timer list: head at 0xFFF01C6C, nodes `{next, prev, expiry, callback, argument}`, start 0xEDE2 (stops first
+when `prev` is set, inserts sorted with interrupts off, programs the hardware timer when the node becomes the
+head), stop 0xEEB4, init 0x195B0 (does not unlink). Time is `[0x0AC00004] + [0xFFF0560C]`. Stopping the head timer
+clears the pending-timer flag (0xEF4C with 0x10) but does not program the hardware timer for the next node.
+
+## "Device cannot wakeup" hang
+
+The WLAN core sometimes did not come back from a deep sleep while the host was in standby; the driver then
+reports `Device cannot wakeup`. It also happened with the stock firmware and with firmware 02.138. The sleep
+record showed that "go" was written to the power controller and the reset code never ran again.
+
+With the current modules (longer power-up waits, idle hook, timer minimum) the device ran 792 standby cycles of
+about 254 s in a row without a hang. Which of the changes ended the hangs is not known; they were not
+tested one by one.
+
+## Host standby refused by the driver
+
+`xr_wlan_suspend` (`xr_pwrmgr.o` in `libxrwireless.a`) refuses the suspend, without naming a reason, when
+`bh_error` (`xr_drv_common` + 0x1E4) is set or the stay-awake timer at `xr_drv_common` + 0x1C0 runs.
+
+- `xr_pm_set_active_tmo` starts that timer: join (3 s), scan, authentication frame (5 s), restart of the upper
+  layer, user configuration, and `xr_ap_ps_manager`. The last one runs when the firmware reports buffered
+  broadcasts after a DTIM beacon, for DTIM period x (beacon interval + 20) ms, about 350 ms.
+- On the device about 2.7 % of the standby attempts were refused, all with the timer running at entry.
+- esphome-xr806 waits for the timer as the last step before the suspend (up to 400 ms in steps of 10 ms,
+  `keepalive_offload_wait_for_driver`). With that, 252 cycles had 14 cases with the timer running, waits of 10 to
+  50 ms, and no refusal.
+
+## PRCM register 0x260
+
+`PRCM->BLE_RCOSC_CALIB_CTRL0`, the calibration of the RC oscillator. Bits 24..26 are its state: `22010280` is
+"wait for the timer", `23010280` is "wait for the calibration to finish". Both values appear in normal operation.
