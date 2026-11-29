@@ -257,13 +257,23 @@ SECTIONS
          * The gpio component holds interrupt handlers, and UART is polled on every
          * loop pass, so both stay in RAM. The ESPHome core, GPIO pin, wake and
          * standby objects sit directly in obj/ and are not matched here.
-         * The Tuya low-power host is the exception: it holds the vtable and inline
-         * methods of XR806TuyaLowPowerHost, which run in task context before and
-         * after pm_enter_mode_timeout(), never with the flash off.
          */
         EXCLUDE_FILE (*/obj/auto/components/uart/* */obj/auto/components/gpio/*) */obj/auto/components/*.o (.text .text.* .rodata .rodata.*)
         */obj/main.o (.text .text.* .rodata .rodata.*)
+        /* Keepalive hand-over to the WLAN firmware: called before and after standby, never inside it. */
+        */obj/xr_api_keepalive_offload.o (.text .text.* .rodata .rodata.*)
+        /* WLAN firmware swap and restart after a hang: main loop only, never inside standby. */
+        */obj/xr_wlan_fw_swap.o (.text .text.* .rodata .rodata.*)
+        /* Wake lines from the Tuya MCU's product information: set up once from the main loop. */
         */obj/xr_tuya_low_power_host.o (.text .text.* .rodata .rodata.*)
+        /*
+         * Small functions that the compiler emits into RAM objects but that only task context calls:
+         * setup_output_pin() runs in setup(), the others ran from XIP until their callers changed.
+         */
+        *(.text._ZN7esphome16setup_output_pinEPNS_7GPIOPinEb)
+        *(.text._ZNK7esphome4uart18XR806UARTComponent18get_rx_error_countEv)
+        *(.text._ZN7esphome9Component11mark_failedEPKNS_9LogStringE)
+        *(.text._ZNK7esphome5xr80619XR806LowPowerPolicy17standby_requestedEv)
         *libnoise_c.a: (.text .text.* .rodata .rodata.*)
         *libsodium.a: (.text .text.* .rodata .rodata.*)
 
