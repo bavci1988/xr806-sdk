@@ -109,7 +109,10 @@ Source: `esphome/components/xr806/build_support/wlan_fw_module.py` and `wlan_kee
   repository. Any other stock file is refused.
 - The modules lie over the vendor keepalive, the vendor sleep handler and the debug hooks, inside data the stock
   file already loads, so the file keeps its size. Free code areas: 0x09009D84..0x0900A820 (with two words that
-  other functions read left in place), 0x0900B6DC..0x0900B830 and 0x0900B408..0x0900B4F4.
+  other functions read left in place), 0x0900B6DC..0x0900B830 and 0x0900B408..0x0900B4F4, 3248 bytes in all.
+- The modules are compiled with the toolchain of the build (GCC 10.3 under PlatformIO, 13.2 with the SDK's own
+  build) and need about 3150 to 3160 bytes. Copying, clearing and comparing memory use the ROM's own functions
+  (0xECE1, 0xED13, 0xED21) to keep them small; a test checks that at least 64 bytes stay free.
 - Module data is in the vendor keepalive's data area (0x0900BB8C..0x0900BFB0), which the file does not load. The
   vendor keepalive's initialisation function (0x0900076C) becomes a jump to `module_init`, which clears it.
 - The file's checksum is the last word of record type 4: all 32-bit words of the file sum to zero.
@@ -157,10 +160,12 @@ Changed words of the firmware:
 
 - Before standby the API encrypts the frames as usual; the socket write is caught (`lwip_write` is linked through
   a wrapper), and the frames go to the firmware with lwIP's sequence numbers.
-- Frames built per sleep: (`wake_after` - 40 s) / `ping_interval`, plus one spare, at most 30. The firmware stops
+- Frames built per sleep: (time left until the planned wake - 40 s) / `ping_interval`, plus one spare, at most 30.
+  The planned wake is `wake_after` after the last one; a wake by Home Assistant, a browser or OTA does not move it. The firmware stops
   one frame before the end of the list; the host sends the remaining frames after the wake.
 - After the wake the host reads the state, moves lwIP's sequence by the frames the firmware sent and sends the
-  frames it did not send, so the Noise counters of both sides match. Anything unexpected closes the API
+  frames it did not send, so the Noise counters of both sides match. They go out in one write: written one by one,
+  each became a segment of its own and filled lwIP's queue of unacknowledged segments (17 on LibreTiny). Anything unexpected closes the API
   connection, and Home Assistant connects again.
 - The flash image keeps the stock `wlan_fw.bin`. `XR806WlanFirmwareSwap` loads the changed firmware 60 s after the
   station connected, by restarting the WLAN core, and goes back to the stock firmware when the station does not
