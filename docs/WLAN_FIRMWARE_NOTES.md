@@ -216,6 +216,8 @@ tested one by one.
 - esphome-xr806 waits for the timer as the last step before the suspend (up to 400 ms in steps of 10 ms,
   `keepalive_offload_wait_for_driver`). With that, 252 cycles had 14 cases with the timer running, waits of 10 to
   50 ms, and no refusal.
+- A WLAN scan (ESPHome scans up to three times after connecting unless `post_connect_roaming: false`) keeps the
+  timer running for longer than these waits, so the next one or two suspends after a scan are refused.
 
 ## PRCM register 0x260
 
